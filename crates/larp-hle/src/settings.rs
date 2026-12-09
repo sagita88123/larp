@@ -1070,6 +1070,9 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
+                if o.def.key == "frame_rate" {
+                    larp_gpu::frame::set_target_fps(Some(v as u32));
+                }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"

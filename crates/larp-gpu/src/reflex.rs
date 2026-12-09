@@ -385,6 +385,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::submitzones::tick_begin();
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -414,6 +415,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::submitzones::tick_end();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()

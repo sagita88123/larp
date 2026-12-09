@@ -3437,6 +3437,9 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// True after `defer_fill` queued at-close fills onto `deferred.at_close`,
+    /// so `close()` skips locking `deferred` when no at-close fills exist.
+    has_at_close: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -7998,6 +8001,7 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_at_close: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -12141,7 +12145,9 @@ impl HostList {
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        if self.has_at_close.swap(false, Ordering::Relaxed) {
+            self.deferred().at_close.run(true);
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -12252,6 +12258,7 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_at_close.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12340,6 +12347,39 @@ impl HostList {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Batched read-only `SHADER_READ` variant of [`Self::uses`] for title
+    /// textures (`copy.rest().is_none()`) in non-diagnostics builds: updates
+    /// `self.named` for every texture in `copies` under a single mutex lock.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn uses_shader_read_batch(
+        &self,
+        copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let class = use_class(SHADER_READ);
+        let mut changed = 0u64;
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for copy in copies.drain(..) {
+                let n = named
+                    .entry(std::sync::Arc::as_ptr(&copy) as usize)
+                    .or_insert_with(|| Named::of(&copy));
+                let before = std::mem::replace(&mut n.last, class);
+                if before != class {
+                    n.seen = 0;
+                    changed += 1;
+                }
+                n.seen |= SHADER_READ;
+            }
+        }
+        if changed > 0 {
+            self.uses_changed.fetch_add(changed, Ordering::Relaxed);
+        }
     }
 
     /// How often a texture the list names went from another use to one
@@ -13004,6 +13044,7 @@ impl HostList {
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
         let mut deferred = self.deferred();
         if deferred.at_close.hold(dst as usize, src as usize, len, from) {
+            self.has_at_close.store(true, Ordering::Relaxed);
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
@@ -13378,14 +13419,14 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
-        }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
         };
+        if !self.deferred().budget_zeroed {
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13561,6 +13602,34 @@ impl HostList {
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+    }
+
+    /// Flushes a recording state's deduplicated COM holds (`IUnknown`) and
+    /// `Arc<Shadow>` holds into `deferred` under a single mutex acquisition.
+    pub(crate) fn keep_batch(
+        &self,
+        kept: &mut Vec<crate::draw::KeptUnk>,
+        copies: &mut Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    ) {
+        if kept.is_empty() && copies.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if !kept.is_empty() {
+            deferred.kept.reserve(kept.len());
+            for crate::draw::KeptUnk(id, obj) in kept.drain(..) {
+                if deferred.kept_ids.insert(id) {
+                    deferred.kept.push(obj);
+                }
+            }
+        }
+        if !copies.is_empty() {
+            for (copy, shadow) in copies.drain(..) {
+                if let std::collections::hash_map::Entry::Vacant(v) = deferred.copies_held.entry(copy) {
+                    v.insert(shadow);
+                }
+            }
         }
     }
 
@@ -19851,6 +19920,7 @@ pub(crate) mod pix_test_support {
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            has_at_close: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),

@@ -925,6 +925,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    bump_heap_structures_gen();
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1151,6 +1152,7 @@ fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire(old);
+        bump_heap_structures_gen();
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1708,6 +1710,15 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Monotonic generation bumped whenever `heap_slots` or top-level `map` entries change,
+/// letting `heap_structures_cached` skip per-dispatch `Vec` allocations & lock churn on
+/// repeat RT dispatches within the same host command list.
+static HEAP_STRUCTURES_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_heap_structures_gen() {
+    HEAP_STRUCTURES_GEN.fetch_add(1, Ordering::Release);
+}
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1760,6 +1771,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    bump_heap_structures_gen();
     Some(resource)
 }
 
@@ -1794,6 +1806,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            bump_heap_structures_gen();
             return;
         }
     }
@@ -1821,6 +1834,7 @@ impl Drop for Remake {
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
+            bump_heap_structures_gen();
             s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
@@ -1852,6 +1866,24 @@ impl Drop for Remake {
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
+/// Fast cached entry point for [`heap_structures`]: skips per-dispatch `Vec`
+/// allocations and `heap_slots`/`map_read` locks when `list` already retained
+/// all heap structures at the current [`HEAP_STRUCTURES_GEN`].
+pub(crate) fn heap_structures_cached(list: &HostList, hash: &str, cached: &mut (u64, u64)) -> bool {
+    let id = list.id();
+    let epoch = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+    if cached.0 == id && cached.1 == epoch && made().is_some() {
+        H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if heap_structures(list, hash) {
+        *cached = (id, HEAP_STRUCTURES_GEN.load(Ordering::Acquire));
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
         count(hash, P_DROPPED);

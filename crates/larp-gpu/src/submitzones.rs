@@ -121,6 +121,33 @@ static PREV_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static PREV_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SLOW_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SLOW_RECORD_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_TICK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAX_TICK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TICK_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TICK_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static TICK_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn tick_begin() {
+    if crate::cardzones::times() {
+        TICK_STARTED.with(|c| c.set(Some(std::time::Instant::now())));
+    }
+}
+
+pub(crate) fn tick_end() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    if let Some(started) = TICK_STARTED.with(|c| c.take()) {
+        let us = started.elapsed().as_micros() as u64;
+        LAST_TICK_US.store(us, std::sync::atomic::Ordering::Relaxed);
+        MAX_TICK_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+        TICK_SUM_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        TICK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 pub(crate) static HB_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HB_SPANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HB_OWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -212,11 +239,13 @@ pub(crate) fn on_present(dt_us: u32, drawn: u64) {
     if dt_us > 36_000 && prev_drawn > 0 && draws >= 200 {
         let count = SLOW_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if count < 5 {
+            let tick_us = LAST_TICK_US.load(std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "slow frame (LARP_CARD_TIMES): dt={:.2}ms draws={} submits={}",
+                "slow frame (LARP_CARD_TIMES): dt={:.2}ms draws={} submits={} last_tick={:.2}ms",
                 f64::from(dt_us) / 1000.0,
                 draws,
                 submits_now.saturating_sub(prev_submits),
+                tick_us as f64 / 1000.0,
             );
         }
     }
@@ -264,6 +293,17 @@ pub(crate) fn report(frames: f64) {
     parts.sort_by(|a, b| b.0.cmp(&a.0));
     let summary: Vec<_> = parts.into_iter().map(|(_, s)| s).collect();
     tracing::info!("submitzones (LARP_CARD_TIMES): {}", summary.join("; "));
+    let tick_count = TICK_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let tick_sum = TICK_SUM_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let tick_max = MAX_TICK_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if tick_count > 0 {
+        tracing::info!(
+            "ingame_tick (LARP_CARD_TIMES): avg={:.2}ms max={:.2}ms ({:.1}/f)",
+            tick_sum as f64 / 1000.0 / tick_count as f64,
+            tick_max as f64 / 1000.0,
+            tick_count as f64 / frames,
+        );
+    }
     let hb_slots = HB_SLOTS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let hb_spans = HB_SPANS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let hb_owned = HB_OWNED.swap(0, std::sync::atomic::Ordering::Relaxed);

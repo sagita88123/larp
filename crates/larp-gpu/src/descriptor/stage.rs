@@ -136,9 +136,23 @@ use crate::object::This;
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+/// the submitting thread looks. Standard VRAM (>= 12 GiB) retains views for
+/// ~2 seconds (120 frames) so cutscene/shadow/probe passes do not thrash
+/// staged slots or invalidate `PersSnapshot`; compact VRAM (<= 8 GiB) uses
+/// a tighter 32-frame window.
+const IDLE_FRAMES: u64 = 120;
+const IDLE_FRAMES_COMPACT: u64 = 32;
+const SWEEP_FRAMES: u64 = 32;
+const DEAD_THREAD_FRAMES: u64 = 16;
+
+#[inline]
+fn idle_frames() -> u64 {
+    if crate::cardmem::figures().is_some_and(|f| f.budget <= 8u64 << 30) {
+        IDLE_FRAMES_COMPACT
+    } else {
+        IDLE_FRAMES
+    }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2147,6 +2161,7 @@ fn sweep_table_incremental(
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    idle_limit: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2167,7 +2182,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle_limit >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2214,14 +2229,14 @@ pub(crate) fn sweep() {
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    SNAPSHOT_EPOCH.fetch_add(1, Release);
+    let idle_limit = idle_frames();
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, now, idle_limit, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2230,10 +2245,13 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_limit < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            if !gone.is_empty() {
+                SNAPSHOT_EPOCH.fetch_add(1, Release);
+            }
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             {
@@ -2253,7 +2271,7 @@ pub(crate) fn sweep() {
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if frame >= mine.framed_in + DEAD_THREAD_FRAMES {
             mine.next_set(frame);
         }
     }
@@ -2667,10 +2685,11 @@ mod tests {
         let table = Table([const { OnceLock::new() }; PAGES]);
         let ranged = Mutex::new(None);
         let cursor = AtomicUsize::new(0);
+        let now = 10 + IDLE_FRAMES + 10;
 
         // Empty table returns 0 and leaves cursor unchanged.
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, now, IDLE_FRAMES, &mut retired), 0);
         assert!(retired.is_empty());
 
         // Sparse non-contiguous pages including the last page (`PAGES - 1`):
@@ -2686,7 +2705,7 @@ mod tests {
         let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
         for (step, expected) in expected_batches.iter().enumerate() {
             retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, now, IDLE_FRAMES, &mut retired);
             assert_eq!(swept, 2, "step {step} swept wrong page count");
             assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
             for &p in expected {
@@ -2702,7 +2721,7 @@ mod tests {
         put_entry(&table, &ranged, 0, 10, 2, None);
         put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
         retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, now, IDLE_FRAMES, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
     }
@@ -2715,6 +2734,7 @@ mod tests {
         let ranged_b = Mutex::new(None);
         let cursor_a = AtomicUsize::new(0);
         let cursor_b = AtomicUsize::new(0);
+        let now = 10 + IDLE_FRAMES + 10;
 
         // 20 expired entries with `range == None` in `table_a`, and 20 in `table_b`.
         for i in 0..20u32 {
@@ -2726,8 +2746,8 @@ mod tests {
         // do NOT attempt to acquire `ranged.lock()`.
         let _ranged_guard = ranged_a.lock().unwrap();
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, now, IDLE_FRAMES, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, now, IDLE_FRAMES, &mut retired), 1);
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
@@ -2749,6 +2769,17 @@ mod tests {
     }
 
     #[test]
+    fn sweep_does_not_bump_snapshot_epoch_when_nothing_evicted() {
+        assert!(IDLE_FRAMES >= IDLE_FRAMES_COMPACT);
+        assert!(SWEEP_FRAMES >= 16);
+        assert!(DEAD_THREAD_FRAMES >= 8);
+        assert!(idle_frames() == IDLE_FRAMES || idle_frames() == IDLE_FRAMES_COMPACT);
+        let before = snapshot_epoch();
+        sweep();
+        assert_eq!(snapshot_epoch(), before);
+    }
+
+    #[test]
     #[ignore = "manual release benchmark"]
     fn benchmark_stage_incremental_sweep() {
         use std::hint::black_box;
@@ -2766,6 +2797,7 @@ mod tests {
         const ALLOC_PAGES: usize = 32;
         const EXPIRED_PER_PAGE: usize = 8;
         const ROUNDS: usize = 128;
+        let now = 10 + IDLE_FRAMES + 10;
 
         // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
         let old_table = Table([const { OnceLock::new() }; PAGES]);
@@ -2799,7 +2831,7 @@ mod tests {
                         continue;
                     }
                     let key = e.key.load(Acquire);
-                    if key != 0 && (used + IDLE_FRAMES >= 100 || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                    if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                         continue;
                     }
                     let Ok(mut held) = e.kept.try_lock() else { continue };
@@ -2849,7 +2881,7 @@ mod tests {
             }
             let t0 = Instant::now();
             retired.clear();
-            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, now, IDLE_FRAMES, &mut retired);
             let retired_n = retired.len();
             if !retired.is_empty() {
                 let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));

@@ -181,6 +181,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.mark_used();
     let body_started = lock_started.map(|t| {
         crate::submitzones::add_sample(crate::submitzones::RECORD_LOCK, t.elapsed().as_micros() as u64);
         std::time::Instant::now()
@@ -272,6 +273,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -397,7 +399,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_for_recycle();
                 states.push(state);
             }
             drop(_uploads);
@@ -444,7 +446,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < idle_most.0 {
                 spare.push(state);
@@ -518,6 +520,10 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -626,6 +632,10 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -992,6 +1002,9 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     let started = crate::cardzones::times().then(std::time::Instant::now);
     if let Some(host) = host_list(this) {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -1027,12 +1040,28 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    if let Some(host) = host_list(this) {
+        let timed = crate::cardzones::times();
+        let lock_started = timed.then(std::time::Instant::now);
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let body_started = lock_started.map(|t| {
+            crate::submitzones::add_sample(crate::submitzones::RECORD_LOCK, t.elapsed().as_micros() as u64);
+            std::time::Instant::now()
+        });
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
+        guard.reset(pipeline);
+        if let Some(t) = body_started {
+            let us = t.elapsed().as_micros() as u64;
+            crate::submitzones::add_sample(crate::submitzones::RECORD_BODY, us);
+            if us > 4_000 {
+                crate::submitzones::slow_record(std::panic::Location::caller(), us);
+            }
+        }
+    }
     S_OK
 }
 

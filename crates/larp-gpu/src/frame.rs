@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -27,6 +27,9 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 struct Clock {
     start: Instant,
+    /// Unclamped interval requested by the title (`SetFrameIntervalX`).
+    title_interval: Duration,
+    /// Effective pacing interval after honoring high-refresh / uncapped `frame_rate`.
     interval: Duration,
     /// Per event kind (origin, vblank, flip): the monotonic deadline of the
     /// last wait that completed without timing out. Re-anchored to `now` when
@@ -36,9 +39,38 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Configured frame-rate target (`u32::MAX` = unset, `0` = uncapped, `> 0` = FPS).
+static TARGET_FPS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn effective_interval(title_interval: Duration, target_fps: Option<u32>) -> Duration {
+    match target_fps {
+        None => title_interval,
+        Some(0) => Duration::ZERO,
+        Some(fps) => title_interval.min(Duration::from_micros(1_000_000 / u64::from(fps))),
+    }
+}
+
+fn configured_target_fps() -> Option<u32> {
+    match TARGET_FPS.load(Ordering::Relaxed) {
+        u32::MAX => std::env::var("LARP_FRAME_RATE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        fps => Some(fps),
+    }
+}
+
+/// Updates the frame pacer's target FPS from `frame_rate` settings (`0` = uncapped,
+/// `None` = follow the title's `SetFrameIntervalX` unmodified) so Xbox's 60 Hz
+/// display interval never silently caps high-refresh PC play.
+pub fn set_target_fps(fps: Option<u32>) {
+    TARGET_FPS.store(fps.unwrap_or(u32::MAX), Ordering::Relaxed);
+    if let Some(c) = clock().as_mut() {
+        c.interval = effective_interval(c.title_interval, configured_target_fps());
+    }
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -51,13 +83,15 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let title_interval = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = effective_interval(title_interval, configured_target_fps());
+    tracing::info!(?title_interval, ?interval, "frame interval: asked by the title");
     *clock() = Some(Clock {
         start: Instant::now(),
+        title_interval,
         interval,
         deadlines: [None; 3],
     });
@@ -118,10 +152,14 @@ fn pace_deadline(
 fn next_wait(kind: u32, limit: Duration) -> (Duration, Duration, bool) {
     let mut clock = clock();
     let now = Instant::now();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: now,
-        interval: SIXTIETH,
-        deadlines: [None; 3],
+    let c = clock.get_or_insert_with(|| {
+        let interval = effective_interval(SIXTIETH, configured_target_fps());
+        Clock {
+            start: now,
+            title_interval: SIXTIETH,
+            interval,
+            deadlines: [None; 3],
+        }
     });
     let idx = kind_index(kind);
     let interval = c.interval;
@@ -350,5 +388,15 @@ mod tests {
         assert!(top);
         assert_eq!(wp, Duration::ZERO);
         assert!(dp.is_none());
+    }
+
+    #[test]
+    fn effective_interval_respects_high_or_uncapped_frame_rate() {
+        assert_eq!(effective_interval(SIXTIETH, None), SIXTIETH);
+        assert_eq!(effective_interval(SIXTIETH, Some(30)), SIXTIETH);
+        assert_eq!(effective_interval(SIXTIETH, Some(60)), Duration::from_micros(16_666));
+        assert_eq!(effective_interval(SIXTIETH, Some(90)), Duration::from_micros(11_111));
+        assert_eq!(effective_interval(SIXTIETH, Some(120)), Duration::from_micros(8_333));
+        assert_eq!(effective_interval(SIXTIETH, Some(0)), Duration::ZERO);
     }
 }
