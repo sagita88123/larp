@@ -112,7 +112,24 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            (
+                "look.section.detail",
+                &[
+                    "taa",
+                    "texture_detail",
+                    "+graphics_preset",
+                    "bvh_quality",
+                    "rt_directional_shadows",
+                    "rt_local_shadows",
+                    "rt_dynamic_shadows",
+                    "directional_shadow_quality",
+                    "local_shadow_quality",
+                    "global_illumination_quality",
+                    "reflection_quality",
+                    "subsurface_scatter_quality",
+                    "volumetrics_lighting_quality",
+                ],
+            ),
         ],
     ),
     (

@@ -2054,10 +2054,9 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        // Spike-damped EWMA: clamp single-frame spikes so one cutscene hitch
+        // does not throw off generated-frame cadence for subsequent frames.
+        p.interval = smooth_interval(p.interval, p.step);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2380,6 +2379,16 @@ fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }
 
+/// Smooths a new title frame step into the pacer's interval estimate while
+/// damping single-frame upward spikes (e.g. cutscene transitions) to at most
+/// 1.75x the current interval so generated frames do not oscillate.
+fn smooth_interval(current: Duration, step: Duration) -> Duration {
+    let clamped = clamp_step(step);
+    let max_up = current.saturating_mul(7) / 4;
+    let bounded = clamped.min(max_up.max(Duration::from_millis(16)));
+    (current.saturating_mul(3) + bounded) / 4
+}
+
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
 ///
 /// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
@@ -2685,7 +2694,18 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, anchor_wait_cap, clamp_step, smooth_interval};
+
+    #[test]
+    fn smooth_interval_damps_single_frame_spikes() {
+        let base = Duration::from_millis(20);
+        // A 120 ms cutscene spike should not double the pacer interval.
+        let after_spike = smooth_interval(base, Duration::from_millis(120));
+        assert!(after_spike < Duration::from_millis(25), "spike over-pulled interval: {after_spike:?}");
+        // Steady 16 ms frames pull the interval smoothly downward.
+        let faster = smooth_interval(base, Duration::from_millis(16));
+        assert_eq!(faster, Duration::from_millis(19));
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {

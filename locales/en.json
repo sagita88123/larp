@@ -136,7 +136,7 @@
         "look.start.fg_backend.label": "Frame generation pacing",
         "look.start.fixed": "Fixed by the environment or the command line: not changed here.",
         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
-        "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
+        "look.start.graphics_preset.about": "Applies a reversible 60 FPS performance preset: performance upscaling, textures one level down, and tuned ray-tracing, shadow, GI, reflection, SSS, and volumetric quality. Leaves resolution, frame generation, and memory budgets unchanged. Press A to apply or restore the previous values.",
         "look.start.graphics_preset.label": "Performance preset",
         "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",
         "look.start.haptics_gain.label": "DualSense haptics gain",

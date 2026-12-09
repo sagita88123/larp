@@ -250,8 +250,19 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// counted: a copy shaders write takes its size twice). On compact <= 8 GiB
+/// VRAM cards this caps at `512 MiB` (`1 GiB` worst-case with twins) instead
+/// of `1,024 MiB` (`2 GiB` with twins).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_COMPACT: u64 = 512 << 20;
+
+pub(crate) fn card_most_for(compact_vram: bool) -> u64 {
+    if compact_vram { CARD_MOST_COMPACT } else { CARD_MOST }
+}
+
+fn card_most() -> u64 {
+    card_most_for(crate::cardmem::compact_vram())
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -289,7 +300,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -342,6 +353,18 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MIN: u64 = 512 << 20;
+
+/// Scales the GPU-upload mapped window cap to a quarter of VRAM budget
+/// clamped to `[512 MiB, 4,096 MiB]`, so an 8 GiB card reserves at most
+/// ~1.8–2.0 GiB for mapped windows while 16+ GiB cards keep the full 4 GiB.
+pub(crate) fn window_mapped_most_for(budget: Option<u64>) -> u64 {
+    budget.map_or(WINDOW_MAPPED_MOST, |b| (b / 4).clamp(WINDOW_MAPPED_MIN, WINDOW_MAPPED_MOST))
+}
+
+fn window_mapped_most() -> u64 {
+    window_mapped_most_for(crate::cardmem::figures().map(|f| f.budget))
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -405,7 +428,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -743,15 +766,26 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+/// Maximum total capacity (`64 MiB` standard, `32 MiB` on compact <= 16 GiB RAM)
+/// and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+const SNAPSHOT_POOL_KEPT_COMPACT: usize = 32 << 20;
+
+pub(crate) fn snapshot_pool_kept_for(compact_ram: bool) -> usize {
+    if compact_ram { SNAPSHOT_POOL_KEPT_COMPACT } else { SNAPSHOT_POOL_KEPT }
+}
+
+fn snapshot_pool_kept() -> usize {
+    snapshot_pool_kept_for(crate::host::compact_ram())
+}
 
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
-/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// single buffers larger than [`snapshot_pool_kept`], keeps at most 8 buffers
+/// totaling at most [`snapshot_pool_kept`] bytes, and drops evictions outside
 /// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    let cap = snapshot_pool_kept();
+    if v.capacity() == 0 || v.capacity() > cap {
         return;
     }
     let dropped = {
@@ -767,7 +801,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= cap {
                 total = next;
                 i += 1;
             } else {
@@ -1842,6 +1876,16 @@ impl Shadow {
         address - self.start
     }
 
+    #[inline]
+    pub(crate) fn clamp_len(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
+    }
+
+    #[inline]
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
@@ -2020,6 +2064,7 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
@@ -2027,30 +2072,47 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // Taken buffers of the write-combined heap are written by the CPU on
+        // ring cadence (`wcheap`): when ReBAR `GPU_UPLOAD` is available and the
+        // buffer is not aliased in `poolheap`, place it directly in CPU-visible
+        // VRAM so `owned_upload` writes straight into VRAM without staging or
+        // copy-queue waits.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let (buffer, data) = match pooled {
+            Some(buffer) => (buffer, std::ptr::null_mut()),
+            None => {
+                if taken
+                    && let Some((buffer, data)) = host()?.direct_upload_uav_buffer(crate::hostmem::Pool::Copies, size)
+                {
+                    (buffer, data)
+                } else {
+                    // Else placed with other copies (`crate::ownedslab`), zeroed as a
+                    // committed buffer is.
+                    let placed = (|| {
+                        let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                        let buffer = host()?
+                            .owned_title_buffer(size, Some((&heap, offset)))
+                            .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                        slab = Some(placed);
+                        Some(buffer)
+                    })();
+                    let buffer = match placed {
+                        Some(buffer) => buffer,
+                        None => host()?.owned_title_buffer(size, None)?,
+                    };
+                    (buffer, std::ptr::null_mut())
+                }
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2090,16 +2152,38 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let h = host()?;
+        let (buffer, heap, data) = match h.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD) {
+            Some((buffer, heap, data)) => (buffer, heap, data),
+            None => {
+                let (buffer, heap) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Whether this GPU-owned copy (`fed` or `uploaded`) is backed by a
+    /// persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR buffer that the
+    /// CPU writes directly without staging or copy-queue waits.
+    #[inline]
+    pub(crate) fn direct_upload(&self) -> bool {
+        self.owned && !self.data.is_null()
+    }
+
+    /// Write-only CPU pointer into `GPU_UPLOAD` VRAM when [`Self::direct_upload`]
+    /// is true, else null.
+    #[inline]
+    pub(crate) fn direct_ptr(&self) -> *mut u8 {
+        if self.owned { self.data } else { std::ptr::null_mut() }
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2205,11 +2289,15 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let h = host()?;
+        let (buffer, data) = match h.direct_upload_uav_buffer(crate::hostmem::Pool::Copies, size) {
+            Some((buffer, data)) => (buffer, data),
+            None => (h.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut()),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -3441,6 +3529,8 @@ struct Kept {
     until: u64,
     end: u64,
     copy: std::rc::Rc<Arc<Shadow>>,
+    object: Option<Arc<crate::bufobj::Object>>,
+    small: bool,
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3476,7 +3566,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 24;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3514,8 +3604,19 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+            .find(|k| {
+                k.opened == opened
+                    && k.from <= address
+                    && address < k.until
+                    && end <= k.end
+                    && k.object.as_ref().is_none_or(|o| o.in_class())
+            })
+            .map(|k| {
+                if k.small {
+                    note_small(&k.copy);
+                }
+                f(&k.copy)
+            })
     })
 }
 
@@ -3524,7 +3625,7 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
 /// in the place of the oldest.
 fn keep(answer: Kept) {
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
+        kept.retain(|k| k.opened == answer.opened && k.object.as_ref().is_none_or(|o| o.in_class()));
         if kept.len() < KEPT {
             kept.push(answer);
         } else {
@@ -3883,7 +3984,58 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Directly writes title memory under a ReBAR `GPU_UPLOAD`-backed `shadow`
+/// into its write-combined VRAM mapping and flushes WC store buffers, bypassing
+/// staging arenas and the copy queue. Caller must hold `OWNED_SENDS` so
+/// concurrent uploads to the same buffer serialize in title order.
+fn direct_write_owned(shadow: &Shadow, why: Upload) {
+    let len = shadow.len as usize;
+    debug_assert!(shadow.direct_upload());
+    // SAFETY: `shadow.data` is persistently mapped for at least `shadow.len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(shadow.data, len) };
+    match &shadow.uploaded {
+        Some(object) => {
+            let sent_why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, sent_why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, sent_why, into);
+            }
+        }
+        None => {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+            }
+        }
+    }
+    crate::host::Host::wc_fence();
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.direct_upload() {
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        direct_write_owned(shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4063,8 +4215,8 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     // their copies, whatever this ask finds.
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
+        if kept.iter().any(|k| k.opened != opened || k.object.as_ref().is_some_and(|o| !o.in_class())) {
+            kept.retain(|k| k.opened == opened && k.object.as_ref().is_none_or(|o| o.in_class()));
         }
     });
     lookup(address, len, end).map(Found::Shared)
@@ -4484,18 +4636,24 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                let can_keep = entry.object.as_ref().is_none_or(|o| o.in_class());
+                if can_keep {
                     #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    if entry.object.is_none() && shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let small = entry.object.is_none()
+                        && !shadow.owned
+                        && !shadow.mapped
+                        && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST;
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
                         until,
                         end: entry.end,
                         copy: std::rc::Rc::new(shadow.clone()),
+                        object: entry.object.clone(),
+                        small,
                     });
                 }
                 match &entry.object {
@@ -4577,7 +4735,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_lock = (first && copy.direct_upload()).then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+            let sends = if first && direct_lock.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4609,10 +4768,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            if let Some(_direct) = direct_lock {
+                direct_write_owned(&copy, Upload::First);
+            } else {
+                match sends {
+                    Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                    None if first => no_upload(&copy),
+                    None => {}
+                }
             }
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -4959,24 +5122,26 @@ mod tests {
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
-        // Single buffer > 64 MiB must be refused, not kept.
-        give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+        let cap = snapshot_pool_kept();
+        // Single buffer > cap must be refused, not kept.
+        give_back(Vec::with_capacity(cap + 4096));
         assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 
-        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        // Returning 3 chunks slightly under half the cap keeps at most 2 buffers.
+        let chunk = cap / 2 - (2 << 20);
         for _ in 0..3 {
-            give_back(Vec::with_capacity(30 << 20));
+            give_back(Vec::with_capacity(chunk));
         }
         {
             let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             let total: usize = pool.iter().map(Vec::capacity).sum();
-            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert!(total <= cap, "total {total} exceeded {cap}");
             assert_eq!(pool.len(), 2);
         }
 
         // Reuse pops a matching buffer.
-        let reused = pooled(20 << 20);
-        assert!(reused.capacity() >= (20 << 20));
+        let reused = pooled(chunk / 2);
+        assert!(reused.capacity() >= chunk / 2);
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));

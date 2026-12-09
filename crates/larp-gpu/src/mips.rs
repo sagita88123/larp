@@ -1294,8 +1294,10 @@ fn detile(
         return d;
     }
     let slices = if three_d { 1 } else { layout.slices };
-    let mut pieces = Vec::new();
-    for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
+    let level_start = new.0.max(shift);
+    let level_end = new.1.min(layout.desc.mips + shift);
+    let mut pieces = Vec::with_capacity((level_end.saturating_sub(level_start) * slices) as usize);
+    for level in level_start..level_end {
         for slice in 0..slices {
             if whole {
                 pieces.push((level, slice));
@@ -1338,8 +1340,22 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
-    for slice in slices {
+    // Fast path for the 99% single-slice texture case: avoid heap-allocating
+    // a `BTreeSet` and intermediate per-slice `Vec`s during streaming bursts.
+    let single_slice = parts.first().map(|p| p.1);
+    let mut multi_slices: Vec<u32> = Vec::new();
+    let slice_list: &[u32] = if let Some(first) = single_slice
+        && parts.iter().all(|p| p.1 == first)
+    {
+        std::slice::from_ref(&parts[0].1)
+    } else {
+        multi_slices.extend(parts.iter().map(|p| p.1));
+        multi_slices.sort_unstable();
+        multi_slices.dedup();
+        &multi_slices
+    };
+    let mut detile_parts = Vec::with_capacity(parts.len());
+    for &slice in slice_list {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         // Whole reads already use the full layout. Borrow it instead of
@@ -1351,22 +1367,29 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        detile_parts.clear();
+        let mut has_mip0 = false;
+        for &(mip, s, _, footprint, rows, _) in &parts {
+            if s == slice {
+                if mip == 0 {
+                    has_mip0 = true;
+                }
+                detile_parts.push(crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows });
+            }
+        }
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
-            d.done.push((level, slice));
+        for &(level, s, sub, f, rows, row_bytes) in &parts {
+            if s != slice {
+                continue;
+            }
+            d.done.push((level, s));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
-                d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
+                d.hashes.push(((level, s), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             let mut f = f;
@@ -1374,7 +1397,7 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        if cpu && has_mip0 {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];

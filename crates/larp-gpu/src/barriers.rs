@@ -456,6 +456,19 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// Whether `self` strictly covers every stage/access dependency ordered by
+    /// `other` in a global barrier (`SYNC_ALL` covers every sync bit;
+    /// `ACCESS_COMMON` covers every access bit).
+    #[inline]
+    fn subsumes(self, other: Global) -> bool {
+        let sync_covers = |wide: u32, narrow: u32| (wide & SYNC_ALL != 0) || (narrow & !wide == 0);
+        let access_covers = |wide: u32, narrow: u32| wide == ACCESS_COMMON || (narrow != ACCESS_COMMON && narrow & !wide == 0);
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -744,6 +757,47 @@ impl Read {
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+    }
+
+    /// Collapses duplicate or strictly subsumed global barriers within a single
+    /// title `Barrier` call. Every surviving barrier was already validated by
+    /// [`Self::host_access`], so removing entries covered by a wider sibling
+    /// never creates an invalid access pair and shrinks multi-buffer barrier
+    /// bursts (often 10–40 identical global barriers) down to 1–2 entries.
+    fn coalesce(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let candidate = self.kept[i];
+            let mut covered = false;
+            for j in 0..out_len {
+                if self.kept[j].subsumes(candidate) {
+                    covered = true;
+                    break;
+                }
+            }
+            if covered {
+                continue;
+            }
+            // Drop any earlier kept entries strictly covered by `candidate`.
+            let mut write = 0usize;
+            for j in 0..out_len {
+                if !candidate.subsumes(self.kept[j]) {
+                    self.kept[write] = self.kept[j];
+                    write += 1;
+                }
+            }
+            self.kept[write] = candidate;
+            out_len = write + 1;
+        }
+        self.kept.truncate(out_len);
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -1035,6 +1089,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1657,5 +1712,30 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn coalesce_drops_duplicates_and_subsumed_global_barriers() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let wide = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT],
+        };
+        let disjoint = Global {
+            sync: [SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read::default();
+        read.kept = vec![narrow, narrow, disjoint, wide, narrow];
+        read.coalesce();
+        assert_eq!(read.kept, vec![disjoint, wide]);
+
+        // Any FULL barrier subsumes everything else cleanly.
+        read.kept.push(FULL);
+        read.coalesce();
+        assert_eq!(read.kept, vec![FULL]);
     }
 }

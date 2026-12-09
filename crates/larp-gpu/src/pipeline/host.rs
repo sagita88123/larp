@@ -569,7 +569,7 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -890,7 +890,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -947,7 +947,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1074,7 +1074,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: std::sync::Arc::from(format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

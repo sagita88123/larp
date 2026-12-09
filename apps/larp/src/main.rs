@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -166,6 +167,9 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Check this PC's D3D12 hardware, DXR tier, Agility SDK, replacement shaders,
+    /// system DLLs, memory headroom, and NVIDIA shader heap without loading a title.
+    Doctor,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -292,6 +296,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Doctor => doctor::run(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

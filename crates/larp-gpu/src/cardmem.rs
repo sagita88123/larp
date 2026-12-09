@@ -277,9 +277,32 @@ pub(crate) fn share_pool() -> bool {
 
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// 9.4 to 9.7 GB on the card. Raising this threshold to 12 GiB ensures 8 GB,
+/// 10 GB, and 12 GB cards (DXGI budget ~7.2–11.2 GiB) all reclaim ~685–1,170
+/// MiB of alias-pool VRAM while 16+ GB cards keep unshared fast paths.
+const SHARE_UNDER: u64 = 12 << 30;
+
+/// Budget threshold for the compact-VRAM buffer tier: covers 8 GiB cards
+/// (DXGI budget ~7.0–7.6 GiB) and explicit `--card-budget 8192` or lower,
+/// while 12 GiB+ cards (DXGI budget ~10.8+ GiB) keep standard buffer ceilings.
+const COMPACT_VRAM_UNDER: u64 = 9 << 30;
+
+/// Pure tier predicate for compact VRAM sizing (<= 8 GiB cards).
+pub(crate) fn compact_vram_for(budget: Option<u64>) -> bool {
+    budget.is_some_and(|b| b < COMPACT_VRAM_UNDER)
+}
+
+/// Whether this card is on the compact-VRAM tier (<= 8 GiB VRAM or `--card-budget <= 8192`).
+pub(crate) fn compact_vram() -> bool {
+    let asked = ASKED.load(Relaxed);
+    let budget = figures().map(|f| f.budget).or_else(|| (asked != 0).then_some(asked));
+    compact_vram_for(budget)
+}
+
+/// Whether VRAM usage is currently near or over target (within one reserve band).
+pub(crate) fn vram_tight() -> bool {
+    figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target())
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -333,7 +356,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -357,4 +380,56 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_tier_predicates_and_buffer_ceilings_scale_for_8gb_vram_and_16gb_ram() {
+        // 8 GiB VRAM (DXGI ~7.2 GiB or --card-budget 8192) -> compact VRAM tier.
+        assert!(compact_vram_for(Some(7_500 << 20)));
+        assert!(compact_vram_for(Some(8 << 30)));
+        // 12 GiB VRAM (RTX 4070, DXGI ~11 GiB) and unknown -> standard VRAM tier.
+        assert!(!compact_vram_for(Some(11 << 30)));
+        assert!(!compact_vram_for(None));
+        // Alias-pool sharing covers 8–12 GiB cards (budget < 12 GiB).
+        assert!((11 << 30) < SHARE_UNDER);
+        assert!(!((15 << 30) < SHARE_UNDER));
+
+        // 16 GiB physical RAM -> compact RAM tier; 32 GiB -> standard RAM tier.
+        assert!(crate::host::compact_ram_for(Some(16 << 30)));
+        assert!(!crate::host::compact_ram_for(Some(32 << 30)));
+        assert!(!crate::host::compact_ram_for(None));
+
+        // VRAM buffer ceilings halve/shrink cleanly on compact VRAM.
+        assert_eq!(crate::heaps::sizes_for(true), (64 << 20, 16 << 20));
+        assert_eq!(crate::heaps::sizes_for(false), (128 << 20, 32 << 20));
+        assert_eq!(crate::texheap::block_bytes_for(true), 32 << 20);
+        assert_eq!(crate::texheap::block_bytes_for(false), 64 << 20);
+        assert_eq!(crate::ownedslab::slack_for(true), 32 << 20);
+        assert_eq!(crate::ownedslab::slack_for(false), 64 << 20);
+        assert_eq!(crate::shadow::card_most_for(true), 512 << 20);
+        assert_eq!(crate::shadow::card_most_for(false), 1024 << 20);
+        assert_eq!(crate::shadow::window_mapped_most_for(Some(8 << 30)), 2048 << 20);
+        assert_eq!(crate::shadow::window_mapped_most_for(Some(24 << 30)), 4096 << 20);
+        assert_eq!(crate::shadow::window_mapped_most_for(Some(1 << 30)), 512 << 20);
+        assert_eq!(crate::host::spare_most_for(true), 48 << 20);
+        assert_eq!(crate::host::spare_most_for(false), 128 << 20);
+        assert_eq!(crate::sparse::idle_us_for(true), 1_000_000);
+        assert_eq!(crate::sparse::idle_us_for(false), 2_000_000);
+
+        // System-RAM buffer ceilings halve cleanly on compact 16 GiB RAM.
+        assert_eq!(crate::list::idle_most_for(true), (512, 128 << 20));
+        assert_eq!(crate::list::idle_most_for(false), (1024, 256 << 20));
+        assert_eq!(crate::pieces::upload_limits_for(true), (16 << 20, 128 << 20));
+        assert_eq!(crate::pieces::upload_limits_for(false), (32 << 20, 256 << 20));
+        assert_eq!(crate::texevents::upload_limits_for(true), (16 << 20, 128 << 20));
+        assert_eq!(crate::texevents::upload_limits_for(false), (32 << 20, 256 << 20));
+        assert_eq!(crate::shadow::snapshot_pool_kept_for(true), 32 << 20);
+        assert_eq!(crate::shadow::snapshot_pool_kept_for(false), 64 << 20);
+        assert_eq!(crate::host::inflight_fetch_bytes_for(true), 32 << 20);
+        assert_eq!(crate::host::inflight_fetch_bytes_for(false), 64 << 20);
+    }
 }

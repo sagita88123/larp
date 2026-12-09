@@ -134,12 +134,28 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
+/// Upload memory is cut from buffers of this size (`32 MiB` standard, `16 MiB`
+/// on compact <= 16 GiB RAM systems); a request over [`OWN_UPLOAD`] gets a
+/// buffer of its own.
 const UPLOAD: u64 = 32 << 20;
+const UPLOAD_COMPACT: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
-/// The most upload bytes that wait for a submission before a making waits.
+/// The most upload bytes that wait for a submission before a making waits
+/// (`256 MiB` standard, `128 MiB` on compact <= 16 GiB RAM systems).
 const MOST: u64 = 256 << 20;
+const MOST_COMPACT: u64 = 128 << 20;
+
+pub(crate) fn upload_limits_for(compact_ram: bool) -> (u64, u64) {
+    if compact_ram { (UPLOAD_COMPACT, MOST_COMPACT) } else { (UPLOAD, MOST) }
+}
+
+fn upload_arena_bytes() -> u64 {
+    upload_limits_for(crate::host::compact_ram()).0
+}
+
+fn most_waiting_bytes() -> u64 {
+    upload_limits_for(crate::host::compact_ram()).1
+}
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
@@ -267,6 +283,7 @@ enum Rest {
 struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
+    size: u64,
     used: u64,
 }
 
@@ -550,7 +567,7 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > a.size) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -593,9 +610,10 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let size = upload_arena_bytes();
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            Made::Upload(Upload { buffer, data, size, used: 0 })
         }
     })
 }
@@ -830,7 +848,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let limit = most_waiting_bytes();
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > limit);
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);

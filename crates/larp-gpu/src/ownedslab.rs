@@ -40,8 +40,18 @@ const HEAP: u64 = 16 << 20;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
+/// What the heaps kept may hold past twice the copies alive (`64 MiB`
+/// standard, `32 MiB` on compact <= 8 GiB VRAM cards).
 const SLACK: u64 = 64 << 20;
+const SLACK_COMPACT: u64 = 32 << 20;
+
+pub(crate) fn slack_for(compact_vram: bool) -> u64 {
+    if compact_vram { SLACK_COMPACT } else { SLACK }
+}
+
+fn slack_bytes() -> u64 {
+    slack_for(crate::cardmem::compact_vram())
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -97,7 +107,7 @@ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack_bytes())
 }
 
 /// The heap placed in now, and its next free offset.

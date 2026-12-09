@@ -176,6 +176,7 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn device_removed() -> Option<String> {
     let host = host()?;
     // SAFETY: a plain query.
@@ -522,10 +523,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = parse_descriptor_stripes(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -2640,23 +2638,28 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+fn parse_descriptor_stripes(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
 fn parse_copy_memo(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
+    raw.map(str::trim).is_none_or(|v| {
+        v.is_empty()
+            || !(v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no"))
     })
 }
 
-/// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
-/// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+/// Whether per-list thread-local buffer copy memoization (`find_in_list`)
+/// is enabled (`LARP_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
-        if on {
-            tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
+        if !on {
+            tracing::info!("descriptor: LARP_COPY_MEMO=0, per-list weak shadow copy memo disabled");
         }
         on
     })
@@ -4747,19 +4750,26 @@ mod tests {
     }
 
     #[test]
-    fn copy_memo_defaults_off_and_honors_enable_values() {
-        assert!(!parse_copy_memo(None));
-        assert!(!parse_copy_memo(Some("")));
-        assert!(!parse_copy_memo(Some("0")));
-        assert!(!parse_copy_memo(Some("off")));
-        assert!(!parse_copy_memo(Some("FALSE")));
-        assert!(!parse_copy_memo(Some(" no ")));
-        assert!(!parse_copy_memo(Some("invalid")));
-
+    fn copy_memo_defaults_on_and_honors_disable_values() {
+        assert!(parse_copy_memo(None));
+        assert!(parse_copy_memo(Some("")));
         assert!(parse_copy_memo(Some("1")));
         assert!(parse_copy_memo(Some("on")));
         assert!(parse_copy_memo(Some("TRUE")));
         assert!(parse_copy_memo(Some(" yes ")));
+
+        assert!(!parse_copy_memo(Some("0")));
+        assert!(!parse_copy_memo(Some("off")));
+        assert!(!parse_copy_memo(Some("FALSE")));
+        assert!(!parse_copy_memo(Some(" no ")));
+    }
+
+    #[test]
+    fn descriptor_stripes_defaults_to_mode_1_and_honors_overrides() {
+        assert_eq!(parse_descriptor_stripes(None), 1);
+        assert_eq!(parse_descriptor_stripes(Some("")), 1);
+        assert_eq!(parse_descriptor_stripes(Some("0")), 0);
+        assert_eq!(parse_descriptor_stripes(Some(" 2 ")), 2);
     }
 
     #[test]

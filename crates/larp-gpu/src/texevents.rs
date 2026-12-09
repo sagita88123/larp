@@ -102,13 +102,29 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 
 const BUFFER: u32 = 1;
-/// The most upload bytes that wait for a submission; past it an event's
-/// bytes are read and detiled at the drain instead.
+/// The most upload bytes that wait for a submission (`256 MiB` standard,
+/// `128 MiB` on compact <= 16 GiB RAM systems); past it an event's bytes are
+/// read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
+const BOUND_COMPACT: u64 = 128 << 20;
+/// Upload memory is cut from buffers of this size (`32 MiB` standard, `16 MiB`
+/// on compact <= 16 GiB RAM systems); a request over [`OWN_UPLOAD`] gets a
+/// buffer of its own.
 const ARENA: u64 = 32 << 20;
+const ARENA_COMPACT: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+
+pub(crate) fn upload_limits_for(compact_ram: bool) -> (u64, u64) {
+    if compact_ram { (ARENA_COMPACT, BOUND_COMPACT) } else { (ARENA, BOUND) }
+}
+
+fn arena_bytes() -> u64 {
+    upload_limits_for(crate::host::compact_ram()).0
+}
+
+fn bound_bytes() -> u64 {
+    upload_limits_for(crate::host::compact_ram()).1
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -897,7 +913,7 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound_bytes(),
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
@@ -984,6 +1000,7 @@ fn send_late(late: &Arc<Late>) {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
+    size: u64,
     used: u64,
 }
 
@@ -1033,9 +1050,10 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let size = arena_bytes();
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { buffer, data, size, used: 0 })
         }
     })
 }
@@ -1055,7 +1073,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.size) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),

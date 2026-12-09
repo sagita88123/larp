@@ -28,8 +28,10 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 struct Clock {
     start: Instant,
     interval: Duration,
-    /// The tick number at `start` (ticks go on across interval changes).
-    first: u64,
+    /// Per event kind (origin, vblank, flip): the monotonic deadline of the
+    /// last wait that completed without timing out. Re-anchored to `now` when
+    /// a frame overruns `interval`, avoiding tick-boundary sawtooth jitter.
+    deadlines: [Option<Instant>; 3],
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -54,16 +56,10 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
         interval,
-        first,
+        deadlines: [None; 3],
     });
     S_OK
 }
@@ -84,36 +80,141 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// Per event kind (origin, vblank, flip and later kinds): the last tick a
-/// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
+fn kind_index(kind: u32) -> usize {
+    (kind as usize).min(2)
 }
 
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// Computes the wait duration and updated deadline for a monotonic frame pacer.
+///
+/// - When the caller arrives before `target`, sleeps until `target` (zero-drift
+///   periodic cadence) unless `wait > limit` (a poll that times out without
+///   advancing the deadline).
+/// - When the caller arrives at or after `target` (an over-budget frame),
+///   returns immediately (`Duration::ZERO`) and re-anchors the deadline to
+///   `now` so the next fast frame paces cleanly to `now + interval` instead of
+///   firing early and inducing alternating short/long sawtooth jitter.
+fn pace_deadline(
+    last_deadline: Option<Instant>,
+    start: Instant,
+    now: Instant,
+    interval: Duration,
+    limit: Duration,
+) -> (Duration, Option<Instant>, bool) {
+    let target = last_deadline.unwrap_or(start) + interval;
+    if now >= target {
+        (Duration::ZERO, Some(now), false)
+    } else {
+        let wait = target - now;
+        if wait > limit {
+            (limit, None, true)
+        } else {
+            (wait, Some(target), false)
+        }
+    }
+}
+
+/// Returns `(wait, interval, timed_out)` for event `kind` with timeout `limit`,
+/// advancing `kind`'s monotonic deadline when the wait does not time out.
+fn next_wait(kind: u32, limit: Duration) -> (Duration, Duration, bool) {
     let mut clock = clock();
+    let now = Instant::now();
     let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+        start: now,
         interval: SIXTIETH,
-        first: 0,
+        deadlines: [None; 3],
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let idx = kind_index(kind);
     let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+    let (wait, next_deadline, timed_out) = pace_deadline(c.deadlines[idx], c.start, now, interval, limit);
+    if let Some(deadline) = next_deadline {
+        c.deadlines[idx] = Some(deadline);
+    }
+    (wait, interval, timed_out)
 }
+/// Spin tail for hybrid high-resolution frame pacing: wake the OS waitable
+/// timer slightly early and spin the last ~350 µs so 60/90/120+ FPS pacing
+/// lands within tens of microseconds without wasting CPU during the wait.
+const SPIN_MARGIN: Duration = Duration::from_micros(350);
+
+/// Per-thread Windows high-resolution waitable timer, created once per waiting
+/// thread and closed on thread exit.
+#[cfg(windows)]
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle owned by this wrapper.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: null security attributes and unnamed timer.
+        let mut h = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if h.is_null() {
+            // Fallback on older Windows / Wine without HIGH_RESOLUTION support.
+            // SAFETY: null security attributes and unnamed timer.
+            h = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS) };
+        }
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn wait_for(&self, duration: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks_100ns;
+        // SAFETY: owned live waitable timer handle and valid stack due_time pointer.
+        let ok = unsafe { SetWaitableTimer(self.0, &due_time, 0, None, std::ptr::null(), 0) };
+        if ok == 0 {
+            return false;
+        }
+        // SAFETY: owned live waitable timer handle.
+        unsafe { WaitForSingleObject(self.0, INFINITE) == 0 }
+    }
+}
+
+/// Sleeps for `duration` with sub-millisecond accuracy using a per-thread
+/// Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer plus a short final
+/// spin tail, avoiding the ~1–15.6 ms jitter of plain `std::thread::sleep`.
+fn pace_sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + duration;
+    if let Some(sleep_for) = duration.checked_sub(SPIN_MARGIN).filter(|d| !d.is_zero()) {
+        #[cfg(windows)]
+        {
+            thread_local! {
+                static TIMER: Option<HighResTimer> = HighResTimer::new();
+            }
+            let slept = TIMER.with(|t| t.as_ref().is_some_and(|timer| timer.wait_for(sleep_for)));
+            if !slept {
+                std::thread::sleep(sleep_for);
+            }
+        }
+        #[cfg(not(windows))]
+        std::thread::sleep(sleep_for);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -129,37 +230,22 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
+    let (wait, interval, timed_out) = next_wait(kind, limit);
+    // A poll: its time is up before the clock's next deadline can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        std::thread::sleep(wait);
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
-    };
+    crate::framewaits::slept(wait.as_micros() as u64);
+    pace_sleep(wait);
+    let hr = if timed_out { TIMEOUT } else { S_OK };
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, wait.as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -181,7 +267,6 @@ pub(crate) extern "system" fn wait(
         timeout_ms,
         flags,
         hr,
-        tick,
         wait_us = wait.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
@@ -202,4 +287,68 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_sleep_zero_returns_immediately() {
+        let start = Instant::now();
+        pace_sleep(Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_millis(5));
+    }
+
+    #[test]
+    fn pace_sleep_short_and_frame_interval_do_not_undershoot() {
+        let short = Duration::from_micros(200);
+        let t0 = Instant::now();
+        pace_sleep(short);
+        assert!(t0.elapsed() >= short);
+
+        // ~11.1 ms (90 FPS frame period): verify timer reaches target without gross overshoot.
+        let target = Duration::from_millis(5);
+        let t1 = Instant::now();
+        pace_sleep(target);
+        let elapsed = t1.elapsed();
+        assert!(elapsed >= target, "undershot: {elapsed:?} < {target:?}");
+        assert!(elapsed < Duration::from_millis(30), "excessive overshoot: {elapsed:?}");
+    }
+
+    #[test]
+    fn monotonic_pacer_avoids_sawtooth_after_late_frames() {
+        let start = Instant::now();
+        let interval = Duration::from_micros(16_667);
+        let blocking = Duration::from_secs(1);
+
+        // Steady under-budget frames hold exact zero-drift cadence.
+        let (w1, d1, to1) = pace_deadline(None, start, start + Duration::from_millis(12), interval, blocking);
+        assert!(!to1);
+        assert_eq!(w1, Duration::from_micros(4_667));
+        let d1 = d1.unwrap();
+        assert_eq!(d1, start + interval);
+
+        // An over-budget frame (22 ms) returns immediately and re-anchors to `now`.
+        let late_now = d1 + Duration::from_millis(22);
+        let (w2, d2, to2) = pace_deadline(Some(d1), start, late_now, interval, blocking);
+        assert!(!to2);
+        assert_eq!(w2, Duration::ZERO);
+        let d2 = d2.unwrap();
+        assert_eq!(d2, late_now);
+
+        // The next fast frame (12 ms after the late frame) paces cleanly to `interval`
+        // instead of firing early and creating alternating short/long sawtooth jitter.
+        let fast_now = d2 + Duration::from_millis(12);
+        let (w3, d3, to3) = pace_deadline(Some(d2), start, fast_now, interval, blocking);
+        assert!(!to3);
+        assert_eq!(w3, Duration::from_micros(4_667));
+        assert_eq!(d3.unwrap(), d2 + interval);
+
+        // A zero-timeout poll before the next deadline times out without advancing the deadline.
+        let (wp, dp, top) = pace_deadline(d3, start, d3.unwrap() + Duration::from_millis(5), interval, Duration::ZERO);
+        assert!(top);
+        assert_eq!(wp, Duration::ZERO);
+        assert!(dp.is_none());
+    }
 }

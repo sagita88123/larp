@@ -168,13 +168,31 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
+#[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let lock_started = if crate::cardzones::times() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let body_started = lock_started.map(|t| {
+        crate::submitzones::add_sample(crate::submitzones::RECORD_LOCK, t.elapsed().as_micros() as u64);
+        std::time::Instant::now()
+    });
+    f(list, &mut guard);
+    if let Some(t) = body_started {
+        let us = t.elapsed().as_micros() as u64;
+        crate::submitzones::add_sample(crate::submitzones::RECORD_BODY, us);
+        if us > 4_000 {
+            crate::submitzones::slow_record(std::panic::Location::caller(), us);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -303,7 +321,18 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// 128: 45 host lists made a frame, 250 allocations a second, the card
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
+/// Most idle host command lists kept for reuse: `(1024, 256 MiB)` standard,
+/// `(512, 128 MiB)` on compact <= 16 GiB RAM systems.
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+const IDLE_MOST_COMPACT: (usize, u64) = (512, 128 << 20);
+
+pub(crate) fn idle_most_for(compact_ram: bool) -> (usize, u64) {
+    if compact_ram { IDLE_MOST_COMPACT } else { IDLE_MOST }
+}
+
+fn idle_most() -> (usize, u64) {
+    idle_most_for(crate::host::compact_ram())
+}
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
@@ -360,6 +389,7 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let idle_most = idle_most();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -376,7 +406,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            if projected >= idle_most.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -389,7 +419,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < IDLE_MOST.0 {
+                if spare.len() < idle_most.0 {
                     spare.push(state);
                 } else {
                     break;
@@ -399,7 +429,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                if idle.0.len() < idle_most.0 && idle.1 + bytes <= idle_most.1 {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
@@ -416,7 +446,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
+            if spare.len() < idle_most.0 {
                 spare.push(state);
             }
         }
@@ -426,7 +456,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -436,7 +466,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most.0 && idle.1 + bytes <= idle_most.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
@@ -960,9 +990,13 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let started = crate::cardzones::times().then(std::time::Instant::now);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+    }
+    if let Some(t) = started {
+        crate::submitzones::add_sample(crate::submitzones::LIST_RESET, t.elapsed().as_micros() as u64);
     }
     S_OK
 }
@@ -1091,19 +1125,39 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        const EMPTY_BARRIER: Barrier = Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let mut inline = [EMPTY_BARRIER; 17];
+        let mut inline_len = 0usize;
+        let mut spilled: Vec<Barrier> = Vec::new();
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                if !spilled.is_empty() {
+                    spilled.push(hb);
+                } else if inline_len < 16 {
+                    inline[inline_len] = hb;
+                    inline_len += 1;
+                } else {
+                    spilled.reserve(barriers.len());
+                    spilled.extend_from_slice(&inline[..inline_len]);
+                    spilled.push(hb);
+                }
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            if !spilled.is_empty() {
+                spilled.push(UAV_BARRIER);
+            } else {
+                inline[inline_len] = UAV_BARRIER;
+                inline_len += 1;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if !spilled.is_empty() { &spilled } else { &inline[..inline_len] };
         if !host.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]

@@ -404,6 +404,23 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+    /// Direct ReBAR (`GPU_UPLOAD`) write of title bytes `[from, to)` straight
+    /// into the mapped VRAM backing of the fed graphics heap.
+    fn write_direct(&mut self, dst_base: *mut u8, start: usize, from: usize, to: usize) {
+        let off = from - start;
+        let len = to - from;
+        // SAFETY: `dst_base` maps `[start, end)` in `GPU_UPLOAD` VRAM.
+        let dst = unsafe { dst_base.add(off) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[off..off + len];
+            take(from, beside.as_mut_ptr(), len);
+            // SAFETY: `dst` is write-combined VRAM of `len` bytes, disjoint from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+            return;
+        }
+        take(from, dst, len);
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -424,6 +441,28 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if shadow.direct_upload() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            feed.model = Some(vec![0; end - start]);
+        }
+        feed.write_direct(shadow.direct_ptr(), start, start, end);
+        crate::host::Host::wc_fence();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer in CPU-visible VRAM (ReBAR GPU_UPLOAD), fed \
+             directly from title memory with zero staging or copy-queue waits"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -657,7 +696,36 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, direct_ptr) = (heap.start, at.max(heap.start), end.min(heap.end), heap.shadow.direct_ptr());
+        // Direct ReBAR GPU_UPLOAD path: write straight into mapped VRAM, zero
+        // staging arenas and zero copy-queue fence stalls.
+        if !direct_ptr.is_null() {
+            if from < to {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0;
+                for (a, b) in pieces {
+                    feed.write_direct(direct_ptr, start, a, b);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
+                    }
+                }
+                if kept > 0 {
+                    crate::host::Host::wc_fence();
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+            drop(feed);
+            count(HELD_US, held.elapsed().as_micros() as u64);
+            return;
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {

@@ -145,7 +145,7 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+const LOG: usize = 32768;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -688,9 +688,15 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// list named shows the same view until the list ends ([`Live`]), and
 /// nothing met it, so the list's word for it stands.
 static MOVED: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn moved_now() {
     MOVED.fetch_add(1, Release);
+    SNAPSHOT_EPOCH.fetch_add(1, Release);
+}
+
+pub(crate) fn snapshot_epoch() -> u64 {
+    SNAPSHOT_EPOCH.load(Acquire)
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
@@ -1295,6 +1301,10 @@ impl Taken {
             Shows::Kept(k) => live_ref(*k).staged.index,
             Shows::Framed(f) => live_ref(*f).index,
         }
+    }
+
+    pub(crate) fn is_kept(&self) -> bool {
+        matches!(self.shows, Shows::Kept(_))
     }
 
     pub(crate) fn view(&self) -> &View {
@@ -2204,6 +2214,7 @@ pub(crate) fn sweep() {
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    SNAPSHOT_EPOCH.fetch_add(1, Release);
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [

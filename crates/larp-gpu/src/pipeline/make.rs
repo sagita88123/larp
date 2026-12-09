@@ -1313,20 +1313,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
-    // are made and let go with nothing asking, and the world's first frames
-    // make them again at their draws (139 in the first second of one run, a
-    // 1.6 s frame).
+    // The world's load (after the menu's hold, before the render phases) and
+    // dynamic in-play/cutscene creations (once phases are done): kept once
+    // made (`LARP_KEEP_WORLD_LOAD`, default on) under `WORLD_LOAD_MAX` and the
+    // 4 GiB Windows commit-headroom guard so background workers materialize
+    // previously-warmed PSOs before their first draw instead of stalling the
+    // render thread mid-cutscene.
     if keep_world_load()
         && !p.computes()
-        && in_world_load(
+        && p.made.get().is_none()
+        && (in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
             HOLD.load(Ordering::Relaxed),
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
-        )
+        ) || PHASES_DONE.load(Ordering::Relaxed))
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
@@ -1360,10 +1362,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// The most creations the world's load and dynamic in-play/cutscene loads mark
+/// to keep: covers world-entry and cutscene PSO bursts while bounding extra
+/// resident memory (still paused immediately if Windows commit headroom falls
+/// below 4 GiB).
+const WORLD_LOAD_MAX: u64 = 1024;
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
@@ -1390,10 +1393,17 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }
 
-/// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// Whether `LARP_KEEP_WORLD_LOAD` keeps up to `WORLD_LOAD_MAX` pipelines made
+/// for the world's load (still gated by the 4 GiB system-commit headroom
+/// guard): default on; `0`/`off`/`false`/`no` disables.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.map(str::trim).is_none_or(|v| {
+        v.is_empty()
+            || !(v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no"))
+    })
 }
 
 fn keep_world_load() -> bool {
@@ -2562,14 +2572,16 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
+    fn keep_world_load_defaults_on_and_honors_disable_values() {
+        assert!(parse_keep_world_load(None));
+        assert!(parse_keep_world_load(Some("")));
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
         assert!(!parse_keep_world_load(Some("0")));
         assert!(!parse_keep_world_load(Some(" 0 ")));
+        assert!(!parse_keep_world_load(Some("off")));
+        assert!(!parse_keep_world_load(Some("false")));
+        assert!(!parse_keep_world_load(Some("no")));
     }
 
     #[test]

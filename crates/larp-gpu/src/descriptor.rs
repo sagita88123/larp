@@ -1411,7 +1411,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 16;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1564,6 +1564,25 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Decodes a [`Record`] from an already-loaded 32-byte raw `[u64; 4]` slot.
+#[inline]
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<Record> {
+    let tag = words[0] as u32;
+    let i = (words[0] >> 32) as u32;
+    let generation = words[1] as u32;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record {
+        i,
+        generation,
+        carried: [
+            (words[1] >> 32) as u32,
+            words[2] as u32,
+            (words[2] >> 32) as u32,
+            words[3] as u32,
+            (words[3] >> 32) as u32,
+        ],
+    })
 }
 
 /// A description of `N` words, if the title passes one.

@@ -298,12 +298,22 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock (0 uses display refresh divided by sync interval).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
-        // every apply.
+        // every apply (accepts 1..999, or 0 for refresh/vSync).
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("240", 240.0),
+            c("0", 0.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -557,23 +567,117 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    Setting {
+        key: "directional_shadow_quality",
+        page: Page::Picture,
+        label: "Sun shadow quality",
+        about: "Quality of the sun's shadows.",
+        target: field(0x4a0, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "global_illumination_quality",
+        page: Page::Picture,
+        label: "Global illumination quality",
+        about: "Quality of the global illumination.",
+        target: field(0x4a8, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "local_shadow_quality",
+        page: Page::Picture,
+        label: "Local shadow quality",
+        about: "Quality of the shadows of local lights.",
+        target: field(0x4b8, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "reflection_quality",
+        page: Page::Picture,
+        label: "Reflection quality",
+        about: "Quality of reflections (low halves the reflection map resolution).",
+        target: field(0x4c4, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "subsurface_scatter_quality",
+        page: Page::Picture,
+        label: "Subsurface scattering",
+        about: "Quality of subsurface scattering (low and medium run at half resolution).",
+        target: field(0x4c8, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "bvh_quality",
+        page: Page::Picture,
+        label: "Ray-tracing structure quality",
+        about: "Quality of the ray-tracing structures (scales BVH cascades and trace distance).",
+        target: field(0x4f8, Kind::I32),
+        choices: QUALITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rt_directional_shadows",
+        page: Page::Picture,
+        label: "Ray-traced sun shadows",
+        about: "Ray-traced shadows of the sun.",
+        target: field(0x588, Kind::I32),
+        choices: QUALITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rt_local_shadows",
+        page: Page::Picture,
+        label: "Ray-traced local shadows",
+        about: "Ray-traced shadows of local lights (low disables RT local light shadow tracing and shrinks its pools).",
+        target: field(0x58c, Kind::I32),
+        choices: QUALITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rt_dynamic_shadows",
+        page: Page::Picture,
+        label: "Ray-traced moving shadows",
+        about: "Ray-traced shadows of moving objects.",
+        target: field(0x591, Kind::Bool),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "volumetrics_lighting_quality",
+        page: Page::Picture,
+        label: "Volumetric lighting quality",
+        about: "Quality of the lighting of volumetric effects.",
+        target: field(0x5e0, Kind::I32),
+        choices: QUALITY,
+        when: When::Reset,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
-    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
-    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -604,10 +708,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
@@ -623,7 +724,6 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
-    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -664,6 +764,21 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+
+    #[test]
+    fn settings_keys_are_unique_and_frame_rate_supports_high_refresh_targets() {
+        let mut seen = std::collections::HashSet::new();
+        for s in SETTINGS {
+            assert!(seen.insert(s.key), "duplicate setting key: {}", s.key);
+        }
+        let fps = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate");
+        for wanted in ["30", "40", "60", "90", "120", "144", "165", "240", "0"] {
+            assert!(
+                fps.choices.iter().any(|c| c.text == wanted),
+                "frame_rate missing choice {wanted}"
+            );
         }
     }
 }

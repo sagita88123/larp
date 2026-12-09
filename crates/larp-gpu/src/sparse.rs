@@ -76,8 +76,19 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk stands with no user before it is unmapped, in
+/// microseconds (`2 s` standard, `1 s` on compact VRAM or when VRAM is tight
+/// so unused RT/geometry tiles reclaim twice as fast during scene transitions).
 const IDLE_US: u64 = 2_000_000;
+const IDLE_US_TIGHT: u64 = 1_000_000;
+
+pub(crate) fn idle_us_for(tight: bool) -> u64 {
+    if tight { IDLE_US_TIGHT } else { IDLE_US }
+}
+
+fn idle_us() -> u64 {
+    idle_us_for(crate::cardmem::compact_vram() || crate::cardmem::vram_tight())
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,8 +515,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_limit = idle_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_limit > now {
                 break;
             }
             idle.pop_front();

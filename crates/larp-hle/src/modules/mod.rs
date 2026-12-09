@@ -18,10 +18,12 @@ pub mod dstorage;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+pub mod libhttpclient;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod theme;
@@ -63,10 +65,14 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         lifecycle::module(),
         net::module(),
         placement::module(),
+        rpcrt4::module(),
         waits::module(),
         xmem::module(),
         xsystem::module(),
     ];
+    if libhttpclient::forced_offline() {
+        all.push(libhttpclient::fallback_module());
+    }
     if title_memory {
         all.push(xmem::release_module());
     }

@@ -160,6 +160,17 @@ pub struct Tail {
     pub z: u32,
 }
 
+/// Precomputed coordinate-bit XOR masks and block geometry exported for GPU
+/// compute detiling (`larp-gpu::detile`, ported from Neptune).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuFlips {
+    pub flips: [[u32; 14]; 3],
+    pub xor: u32,
+    pub block_log2: u32,
+    pub block_dims: [u32; 3],
+    pub thick: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -704,6 +715,28 @@ impl Layout {
     /// host renders; add them when a title copies into or out of one.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || self.table.is_some()
+    }
+
+    /// Exports coordinate-bit byte-offset masks and block geometry for GPU
+    /// compute detiling across all addressable tiled swizzle modes.
+    pub fn gpu_flips(&self) -> Option<GpuFlips> {
+        let table = self.table?.0;
+        let mut flips = [[0u32; 14]; 3];
+        for (axis, pat) in table.axes.iter().enumerate() {
+            for (bit, dst) in flips[axis].iter_mut().enumerate() {
+                let idx = 1usize << bit;
+                if idx < pat.len() {
+                    *dst = pat[idx];
+                }
+            }
+        }
+        Some(GpuFlips {
+            flips,
+            xor: 0,
+            block_log2: self.alignment.trailing_zeros(),
+            block_dims: self.block,
+            thick: self.thick,
+        })
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -2296,5 +2329,52 @@ mod tests {
             checked > 100,
             "only {checked} random descriptions were valid"
         );
+    }
+
+    #[test]
+    fn gpu_flips_matches_layout_offset_across_swizzles() {
+        let cases = [
+            desc(Dimension::Tex2d, [512, 512, 1], 4, 16, 4, Swizzle::SW_64KB_S),
+            desc(Dimension::Tex2d, [256, 256, 1], 4, 4, 1, Swizzle::SW_64KB_D),
+            desc(Dimension::Tex2d, [256, 128, 1], 3, 8, 4, Swizzle::SW_4KB_S),
+            desc(Dimension::Tex3d, [64, 64, 32], 3, 4, 1, Swizzle::SW_64KB_S),
+        ];
+        for d in cases {
+            let layout = Layout::new(&d).unwrap();
+            let gf = layout.gpu_flips().expect("tiled layout has gpu_flips");
+            for (mip_idx, m) in layout.mips.iter().enumerate() {
+                let [tx, ty, tz] = m.tail.map_or([0, 0, 0], |t| [t.x, t.y, t.z]);
+                let bw = gf.block_dims[0];
+                let bh = gf.block_dims[1];
+                let bd = gf.block_dims[2];
+                let pitch_blks = m.pitch / bw;
+                let max_z = m.depth.min(4);
+                for z in 0..max_z {
+                    for y in [0, m.height / 2, m.height - 1] {
+                        for x in [0, m.width / 2, m.width - 1] {
+                            let xt = x + tx;
+                            let yt = y + ty;
+                            let zt = (if gf.thick { z % bd } else { 0 }) + tz;
+                            let mut in_blk = gf.xor;
+                            for b in 0..14 {
+                                if (xt & (1 << b)) != 0 { in_blk ^= gf.flips[0][b]; }
+                                if (yt & (1 << b)) != 0 { in_blk ^= gf.flips[1][b]; }
+                                if (zt & (1 << b)) != 0 { in_blk ^= gf.flips[2][b]; }
+                            }
+                            let blk = (yt / bh) * pitch_blks + (xt / bw);
+                            let base = if gf.thick {
+                                let slab = u64::from(m.pitch) * u64::from(m.rows) * u64::from(bd) * u64::from(d.element_bytes);
+                                m.offset + u64::from(z / bd) * slab
+                            } else {
+                                u64::from(z) * layout.slice_size + m.offset
+                            };
+                            let gpu_off = base + (u64::from(blk) << gf.block_log2) + u64::from(in_blk);
+                            let cpu_off = layout.offset(mip_idx as u32, x, y, z).unwrap();
+                            assert_eq!(gpu_off, cpu_off, "mismatch at mip={mip_idx} ({x},{y},{z})");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
