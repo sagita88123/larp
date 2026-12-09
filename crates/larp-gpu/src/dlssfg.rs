@@ -2127,6 +2127,13 @@ pub(crate) fn present(
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    if feature.is_none() && p.feature.is_some() {
+        // Release the previous generation's FG feature and settle in-flight
+        // lists before allocating the new NGX/FSR feature so old and new
+        // feature allocations never overlap and blow past the DXGI VRAM budget.
+        p.feature = None;
+        crate::host::settle_for_suspend();
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;

@@ -2440,6 +2440,24 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+/// What each of the layer's background worker threads (post-load pipeline
+/// compiles, storage decompression) calls so uniform >= 8-core CPUs keep them
+/// off the title's primary physical cores.
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what background worker threads call to restrict themselves to tail cores.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Called by background worker threads (e.g. post-load pipeline workers) when
+/// entering steady-state gameplay mode.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the frame pacer. The layer's other
@@ -11415,20 +11433,23 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects: Option<FastSet<*const crate::bufobj::Object>> = None;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+            if !used.is_empty() {
+                let seen = sent_objects.get_or_insert_with(Default::default);
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !seen.insert(std::sync::Arc::as_ptr(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -14754,7 +14775,10 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// Triple-buffered DXGI Flip-Discard swap chain: lets DWM hold the scanned-out
+/// buffer while the GPU finishes rendering the second and CPU/GPU starts the
+/// third, preventing 2x-median `Present(0, ALLOW_TEARING)` back-buffer stalls.
+const BUFFERS: u32 = 3;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).

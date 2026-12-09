@@ -1759,10 +1759,20 @@ fn placed_record(handle: u64, view: View) {
     mirror(handle, host::By::Write);
 }
 
+/// Monotonic generation bumped whenever any sampler descriptor is created or
+/// copied into a sampler heap so command lists can skip re-mirroring unchanged
+/// sampler tables and keep `StageListHit` entries valid across draws.
+static SAMPLER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn sampler_gen() -> u64 {
+    SAMPLER_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
+        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1770,6 +1780,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
+        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1795,6 +1806,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
+        } else if kind == SAMPLERS {
+            SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }

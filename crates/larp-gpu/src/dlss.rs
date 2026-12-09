@@ -165,12 +165,24 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Host ms timestamp of the last `ask_upscaler` / `ask_scale` change from F10
+/// or settings (`0`: none yet / already taken). Used to debounce rapid menu
+/// cycling so multiple keypresses coalesce into one clean frame reset.
+static LAST_ASKED_MS: AtomicU64 = AtomicU64::new(0);
+const RESET_DEBOUNCE_MS: u64 = 350;
+
+fn reset_debounced(last_asked_ms: u64, now_ms: u64) -> bool {
+    last_asked_ms == 0 || now_ms.saturating_sub(last_asked_ms) >= RESET_DEBOUNCE_MS
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    if ASKED_UPSCALER.swap(which, Relaxed) != which {
+        LAST_ASKED_MS.store(crate::host::now_ms().max(1), Relaxed);
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -185,7 +197,10 @@ pub fn missing(upscaler: u32, why: &str) {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let bits = (scale as f32).to_bits();
+    if ASKED_SCALE.swap(bits, Relaxed) != bits {
+        LAST_ASKED_MS.store(crate::host::now_ms().max(1), Relaxed);
+    }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -265,7 +280,11 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0
+        && taken != NOT_TAKEN
+        && taken != asked_for()
+        && reset_debounced(LAST_ASKED_MS.load(Relaxed), crate::host::now_ms())
+    {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -1676,23 +1695,40 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
-        let (feature, old) = {
+        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let asked = (wanted_render, upscale, auto_exposure);
+        let fits_feature = |f: &Feature| {
+            f.output == upscale
+                && render[0] <= f.render[0]
+                && render[1] <= f.render[1]
+                && (f.auto_exposure || !auto_exposure)
+        };
+        let (mut feature, old_to_drain) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-            });
-            let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
+            if slot.as_ref().is_some_and(|f| fits_feature(f)) {
                 (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
             } else {
+                let refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+                if *refused == Some(asked) {
+                    (None, slot.take())
+                } else {
+                    (None, slot.take())
+                }
+            }
+        };
+        if let Some(old) = old_to_drain {
+            // Drop the mismatched feature and settle in-flight lists before
+            // creating the new NGX feature so two feature generations never
+            // overlap in VRAM during F10 upscaler-mode changes.
+            drop(old);
+            crate::host::settle_for_suspend();
+        }
+        if feature.is_none() {
+            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|f| fits_feature(f)) {
+                feature = slot.clone();
+            } else if *refused != Some(asked) {
                 made_here = true;
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
@@ -1700,13 +1736,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
                 };
                 *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                let created = made.map(Arc::new);
+                *slot = created.clone();
+                feature = created;
             }
-        };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
+        }
         let Some(feature) = feature else {
             if made_here {
                 // A failed creation may have set heaps, a root signature or
@@ -1921,4 +1955,19 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod debounce_tests {
+    use super::{RESET_DEBOUNCE_MS, reset_debounced};
+
+    #[test]
+    fn upscaler_frame_reset_debounces_rapid_menu_cycling() {
+        assert!(reset_debounced(0, 0));
+        assert!(reset_debounced(0, 100));
+        assert!(!reset_debounced(1000, 1000));
+        assert!(!reset_debounced(1000, 1000 + RESET_DEBOUNCE_MS - 1));
+        assert!(reset_debounced(1000, 1000 + RESET_DEBOUNCE_MS));
+        assert!(reset_debounced(1000, 1000 + RESET_DEBOUNCE_MS + 500));
+    }
 }

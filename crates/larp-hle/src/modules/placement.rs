@@ -268,6 +268,69 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    if background_bound_to().is_some() {
+        larp_gpu::on_background_thread(background_thread);
+    }
+}
+
+/// On uniform CPUs with >= 8 physical cores (where [`bound_to`] leaves title
+/// threads free across all cores), returns a mask covering the upper ~40% of
+/// physical cores for low-priority background workers (post-load pipeline
+/// compiles, `dstorage` decompression) so RAGE's serial Update/Render/Submit
+/// and `Subrender` threads keep the lower primary physical cores free of
+/// background preemption and L2 cache thrashing.
+fn background_worker_mask(cores: &[(u8, u64)], allowed: u64) -> Option<usize> {
+    if cores.len() < 8 {
+        return None;
+    }
+    let first_class = cores.first()?.0;
+    if cores.iter().any(|&(class, _)| class != first_class) {
+        return None;
+    }
+    let mut masks: Vec<u64> = cores
+        .iter()
+        .map(|&(_, m)| m & allowed)
+        .filter(|&m| m != 0)
+        .collect();
+    if masks.len() < 8 {
+        return None;
+    }
+    masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    let tail = (masks.len() * 2 / 5).max(2);
+    let mask = masks[masks.len() - tail..].iter().fold(0u64, |acc, &m| acc | m);
+    (mask != 0 && mask != allowed).then_some(mask as usize)
+}
+
+fn background_bound_to() -> Option<usize> {
+    static BG_BOUND: OnceLock<Option<usize>> = OnceLock::new();
+    *BG_BOUND.get_or_init(|| {
+        if mode() != Mode::Fast || bound_to().is_some() {
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let mask = background_worker_mask(&cores, allowed as u64)?;
+        tracing::info!(
+            background = listed(mask as u64),
+            all = listed(allowed as u64),
+            "thread placement: uniform >= 8-core CPU; post-load background workers (pipelines, dstorage) are placed on \
+             tail cores so title Update/Render/Subrender threads keep primary physical cores uncontested"
+        );
+        Some(mask)
+    })
+}
+
+/// Pins the calling background worker thread (e.g. `dstorage` or post-load
+/// pipeline worker) to the tail physical cores on uniform >= 8-core CPUs.
+pub fn background_thread() {
+    let Some(mask) = background_bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -548,7 +611,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, background_worker_mask, largest_cache_mask, parse_mode};
     use std::ffi::OsStr;
 
     #[test]
@@ -646,5 +709,28 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn background_worker_mask_isolates_tail_cores_on_uniform_8_plus_core_cpus() {
+        // 10-core / 20-thread uniform CPU (e.g. i9-10850K): upper 4 cores (CPUs 12..20)
+        // isolated for background work, leaving cores 0..6 (CPUs 0..12) uncontested.
+        let cores_10: Vec<(u8, u64)> = (0..10).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        let all_20 = (1u64 << 20) - 1;
+        assert_eq!(background_worker_mask(&cores_10, all_20), Some(0x000f_f000));
+
+        // 8-core / 16-thread uniform CPU: upper 3 cores (CPUs 10..16).
+        let cores_8: Vec<(u8, u64)> = (0..8).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        let all_16 = (1u64 << 16) - 1;
+        assert_eq!(background_worker_mask(&cores_8, all_16), Some(0xfc00));
+
+        // 6-core / 12-thread CPU: do not restrict background workers.
+        let cores_6: Vec<(u8, u64)> = (0..6).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        assert_eq!(background_worker_mask(&cores_6, (1u64 << 12) - 1), None);
+
+        // Hybrid P+E CPU: handled by `bound_to()` (`Mode::Fast`), not here.
+        let mut hybrid = cores_10.clone();
+        hybrid[8].0 = 1;
+        assert_eq!(background_worker_mask(&hybrid, all_20), None);
     }
 }

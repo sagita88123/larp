@@ -1319,17 +1319,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // 4 GiB Windows commit-headroom guard so background workers materialize
     // previously-warmed PSOs before their first draw instead of stalling the
     // render thread mid-cutscene.
+    let post_load = PHASES_DONE.load(Ordering::Relaxed);
     if keep_world_load()
         && !p.computes()
         && p.made.get().is_none()
         && (in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
             HOLD.load(Ordering::Relaxed),
-            PHASES_DONE.load(Ordering::Relaxed),
+            post_load,
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
-        ) || PHASES_DONE.load(Ordering::Relaxed))
-        && world_load_admits(&p)
+        ) || post_load)
+        && world_load_admits(&p, post_load)
     {
         p.world.store(true, Ordering::Relaxed);
     }
@@ -1362,33 +1363,56 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load and dynamic in-play/cutscene loads mark
-/// to keep: covers world-entry and cutscene PSO bursts while bounding extra
-/// resident memory (still paused immediately if Windows commit headroom falls
-/// below 4 GiB).
+/// The most creations the world's load marks to keep on compact (<= 16 GiB) RAM;
+/// larger systems (32+ GiB RAM) raise this ceiling while remaining bounded by the
+/// 4 GiB Windows commit-headroom guard.
 const WORLD_LOAD_MAX: u64 = 1024;
+const WORLD_LOAD_MAX_LARGE_RAM: u64 = 3072;
+/// Dedicated post-load (`PHASES_DONE`) resident PSO reserve so cutscene and
+/// zone-transition pipelines created during gameplay are kept resident by
+/// background workers instead of stalling the render thread in `wait_for()`.
+const DYNAMIC_LOAD_MAX_COMPACT: u64 = 512;
+const DYNAMIC_LOAD_MAX_LARGE_RAM: u64 = 2048;
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+/// Post-load cutscene/transition creations marked ([`world_load_admits`]).
+static DYNAMIC_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
-/// same 4 GiB floor that pauses drawn-pipeline retention).
-fn world_load_admits(p: &Pending) -> bool {
+fn world_load_max_for(compact_ram: bool) -> u64 {
+    if compact_ram { WORLD_LOAD_MAX } else { WORLD_LOAD_MAX_LARGE_RAM }
+}
+
+fn dynamic_load_max_for(compact_ram: bool) -> u64 {
+    if compact_ram { DYNAMIC_LOAD_MAX_COMPACT } else { DYNAMIC_LOAD_MAX_LARGE_RAM }
+}
+
+/// Whether one more creation in the world's load (or post-load cutscene/zone
+/// transition when `post_load` is true) may be marked to keep: bounded by the
+/// RAM-tiered cap and paused immediately once Windows commit headroom drops
+/// below 4 GiB.
+fn world_load_admits(p: &Pending, post_load: bool) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    let compact = crate::host::compact_ram();
+    let (counter, cap) = if post_load {
+        (&DYNAMIC_LOAD_MARKED, dynamic_load_max_for(compact))
+    } else {
+        (&WORLD_LOAD_MARKED, world_load_max_for(compact))
+    };
+    let marked = counter.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !kept_under_commit_guard(marked < cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    counter.fetch_add(1, Ordering::Relaxed) < cap
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
+#[cfg_attr(not(test), allow(dead_code))]
 fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }
@@ -2069,10 +2093,15 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut isolated = false;
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
+                        }
+                        if !isolated && !holding_input() {
+                            crate::host::background_thread();
+                            isolated = true;
                         }
                         let asked = Instant::now();
                         let p = next(i);
@@ -2185,13 +2214,15 @@ fn worker_id(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
 }
 
-/// Sets the calling worker's own priority: normal, or below normal.
+/// Sets the calling worker's own priority: normal (when boosted or during
+/// initial hold), or lowest (during active gameplay so background compiles
+/// never preempt RAGE's serial Update/Render/Submit critical path).
 /// Whether it was set.
 fn set_own_thread_priority(normal: bool) -> bool {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
     };
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_LOWEST };
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
@@ -2544,6 +2575,10 @@ mod tests {
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
         assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
         assert!(!world_load_may_mark(0, true));
+        assert_eq!(world_load_max_for(true), WORLD_LOAD_MAX);
+        assert_eq!(world_load_max_for(false), WORLD_LOAD_MAX_LARGE_RAM);
+        assert_eq!(dynamic_load_max_for(true), DYNAMIC_LOAD_MAX_COMPACT);
+        assert_eq!(dynamic_load_max_for(false), DYNAMIC_LOAD_MAX_LARGE_RAM);
     }
 
     #[test]

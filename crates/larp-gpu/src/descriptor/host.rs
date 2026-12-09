@@ -1642,6 +1642,25 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Lock-free fast path for mirroring a sampler slot on draw binds: samplers
+    /// have no `readable()` resource work, no `texevents`, and no `nullviews`.
+    /// When `self.made[index]` (`Release`-stored after `CreateSampler`) already
+    /// matches the 12-byte `(VIEW_TAG, i, generation)` record at `handle`,
+    /// returns immediately without locking `made_locks` or cloning `View`.
+    #[inline]
+    pub(crate) fn mirror_sampler(&self, index: u32, handle: u64) {
+        if self.sampler && index < self.count {
+            let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            if prev != 0 {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                if tag == VIEW_TAG && prev == (u64::from(generation) << 32 | u64::from(i)) {
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -1904,7 +1923,13 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            // For sampler heaps, clear `made[index]` before `make()` and publish
+            // `key` with `Release` only after `CreateSampler` finishes so lock-free
+            // `mirror_sampler` readers observe a fully written host descriptor.
+            self.made[index as usize].store(
+                if later || self.sampler { 0 } else { key },
+                std::sync::atomic::Ordering::Release,
+            );
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1949,7 +1974,11 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let out = make(&view, self.cpu(index));
+                if self.sampler {
+                    self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                }
+                out
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {

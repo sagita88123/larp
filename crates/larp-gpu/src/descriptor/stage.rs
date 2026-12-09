@@ -256,6 +256,12 @@ pub(crate) fn numbered(index: u32) -> Option<usize> {
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
 
+/// Hoistable `(base, slots)` pair for [`numbered`] across tight loops.
+#[inline]
+pub(crate) fn base_slots() -> Option<(u32, u32)> {
+    heap().map(|h| (h.base, h.slots))
+}
+
 /// Where staging slot `slot` is.
 fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
@@ -1385,19 +1391,26 @@ pub(crate) enum Got {
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
+#[allow(dead_code)]
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
+    take_at(r, live, now())
+}
+
+/// [`take`] with a caller-hoisted frame timestamp (`now_frame()`), avoiding
+/// repeated atomic loads of the current frame across entries of a table.
+pub(crate) fn take_at(r: &Record, live: &Live, now: u64) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
-        0 => take_kept(r.i, r.generation),
+        0 => take_kept(r.i, r.generation, now),
         PLACED => {
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            take_entry(r, true, now)
         }
-        MIP => take_entry(r, true),
+        MIP => take_entry(r, true, now),
         _ => Got::Gone,
     }
 }
@@ -1414,12 +1427,12 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+            None => match take_entry(r, false, now()) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
             },
         },
-        MIP => match take_entry(r, false) {
+        MIP => match take_entry(r, false, now()) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1439,6 +1452,10 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
+pub(crate) fn now_frame() -> u64 {
+    now()
+}
+
 fn now() -> u64 {
     crate::frame::current() + 1
 }
@@ -1491,8 +1508,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
-fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
+fn take_kept(i: u32, generation: u32, now: u64) -> Got {
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1568,15 +1584,14 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
-fn take_entry(r: &Record, make: bool) -> Got {
+fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
@@ -1593,7 +1608,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if e.generation.load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     }
     if !make {
         return Got::Gone;
@@ -1652,7 +1667,7 @@ fn is_other(view: &View) -> bool {
 /// (or one its set has no more): of per-frame memory, the binding thread's
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
-fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+fn take_placed(i: u32, generation: u32, make: bool, now: u64) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
     let framed = with_mine(|m| {
         m.begin();
@@ -1692,7 +1707,6 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
-    let now = now();
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
