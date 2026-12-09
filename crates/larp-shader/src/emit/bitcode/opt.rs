@@ -61,13 +61,18 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Exact loop-invariant code motion: hoists loop-invariant pure ops (handles,
+/// cbuffer loads, pure address math) and immutable table reads (`SLOT_TABLES`,
+/// `SLOT_SHIFTS`, `SLOT_STRIDES`) out of natural loops into their preheaders
+/// or immediate dominators.
+pub const LICM: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -330,6 +335,21 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator of each reached block (`usize::MAX` if unreachable).
+    idom: Vec<usize>,
+    /// DFS entry/exit timestamps on the dominator tree for O(1) dominance queries.
+    dom_in: Vec<u32>,
+    dom_out: Vec<u32>,
+}
+
+impl Tree {
+    /// Whether `a` dominates `b` (both must be reached from entry).
+    #[inline]
+    fn dom(&self, a: usize, b: usize) -> bool {
+        let a_in = self.dom_in[a];
+        let b_in = self.dom_in[b];
+        a_in != 0 && b_in != 0 && a_in <= b_in && self.dom_out[b] <= self.dom_out[a]
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -457,14 +477,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
             // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
+            // the next (a loop's registers that only go round), a branch that
+            // goes one way leaves blocks with one way in, and LICM hoists
+            // loop-invariant handles/table loads so the next merge CSEs them.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    changed |= self.merge(passes);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                }
+                if passes & LICM != 0 {
+                    changed |= self.licm(passes);
                 }
                 if !changed {
                     break;
@@ -572,10 +599,34 @@ impl Module {
         for &b in &order[1..] {
             children[idom[b]].push(b);
         }
+        let mut dom_in = vec![0u32; n];
+        let mut dom_out = vec![0u32; n];
+        let mut timer = 0u32;
+        if !order.is_empty() {
+            let mut dfs = vec![(0usize, 0usize)];
+            while let Some((b, k)) = dfs.last_mut() {
+                let b = *b;
+                if *k == 0 {
+                    timer += 1;
+                    dom_in[b] = timer;
+                }
+                if *k < children[b].len() {
+                    let child = children[b][*k];
+                    *k += 1;
+                    dfs.push((child, 0));
+                } else {
+                    dom_out[b] = timer;
+                    dfs.pop();
+                }
+            }
+        }
         Tree {
             order,
             children,
             preds,
+            idom,
+            dom_in,
+            dom_out,
         }
     }
 
@@ -1174,6 +1225,164 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`LICM`]: hoists loop-invariant pure instructions (handle creations,
+    /// cbuffer loads, pure address math) and immutable host-table reads
+    /// (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`, plus header-block buffer
+    /// loads in store-free shaders) out of natural loops into their preheader
+    /// (or `idom[header]` for non-trapping pure / table-slot ops).
+    ///
+    /// Exact for both Wave32 (NVIDIA) and Wave64 (AMD): never hoists
+    /// `Effect::Lanes` (wave/quad ops), `Effect::Writes` (stores/atomics/barriers),
+    /// or potentially trapping integer division/remainder with non-constant divisor.
+    fn licm(&mut self, passes: u32) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // Group back-edges `latch -> header` by header.
+        let mut header_latches: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &latch in &tree.order {
+            for &succ in successors(self.blocks[latch].term).iter() {
+                if succ != 0 && tree.dom(succ, latch) {
+                    header_latches.entry(succ).or_default().push(latch);
+                }
+            }
+        }
+        if header_latches.is_empty() {
+            return false;
+        }
+
+        // Build natural loop bodies and hoist targets, ordered innermost-first
+        // (smallest body first, then header RPO for determinism).
+        let mut rpo_rank = vec![usize::MAX; n];
+        for (rank, &b) in tree.order.iter().enumerate() {
+            rpo_rank[b] = rank;
+        }
+        struct NatLoop {
+            header: usize,
+            in_loop: Vec<bool>,
+            body_rpo: Vec<usize>,
+            target: usize,
+            speculative: bool,
+        }
+        let mut loops: Vec<NatLoop> = Vec::with_capacity(header_latches.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for (header, latches) in header_latches {
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            stack.clear();
+            for l in latches {
+                if !in_loop[l] {
+                    in_loop[l] = true;
+                    stack.push(l);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &p in &tree.preds[cur] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            // Find outside predecessors of `header`.
+            let mut single_outside: Option<usize> = None;
+            let mut multiple_outside = false;
+            for &p in &tree.preds[header] {
+                if in_loop[p] {
+                    continue;
+                }
+                match single_outside {
+                    None => single_outside = Some(p),
+                    Some(prev) if prev == p => {}
+                    Some(_) => {
+                        multiple_outside = true;
+                        break;
+                    }
+                }
+            }
+            let (target, speculative) = if !multiple_outside
+                && let Some(pre) = single_outside
+                && matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == header)
+            {
+                (pre, false)
+            } else {
+                let idom = tree.idom[header];
+                if idom == usize::MAX || in_loop[idom] {
+                    continue;
+                }
+                (idom, true)
+            };
+            let mut body_rpo: Vec<usize> = tree.order.iter().copied().filter(|&b| in_loop[b]).collect();
+            if body_rpo.is_empty() {
+                continue;
+            }
+            body_rpo.shrink_to_fit();
+            loops.push(NatLoop { header, in_loop, body_rpo, target, speculative });
+        }
+        loops.sort_unstable_by_key(|lp| (lp.body_rpo.len(), rpo_rank[lp.header]));
+
+        let effects = self.effects();
+        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        for lp in &loops {
+            loop {
+                let mut loop_changed = false;
+                for &b in &lp.body_rpo {
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        let eligible = match self.class(&effects, i) {
+                            Effect::Pure => match self.insts[i as usize].op {
+                                Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
+                                    self.int_k(rhs).is_some_and(|(_, k)| k != 0)
+                                }
+                                _ => true,
+                            },
+                            Effect::Reads => fixed.as_ref().is_some_and(|(every, ff)| {
+                                self.fixed_read(i, false, ff)
+                                    || (!lp.speculative && b == lp.header && *every && self.fixed_read(i, true, ff))
+                            }),
+                            Effect::Lanes | Effect::Writes => false,
+                        };
+                        let mut invariant = eligible;
+                        if invariant {
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(op) = v {
+                                    let db = def_block[op as usize];
+                                    if db == usize::MAX || lp.in_loop[db] || !tree.dom(db, lp.target) {
+                                        invariant = false;
+                                    }
+                                }
+                            });
+                        }
+                        if invariant {
+                            self.blocks[lp.target].body.push(i);
+                            def_block[i as usize] = lp.target;
+                            loop_changed = true;
+                            any_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !loop_changed {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -1785,6 +1994,107 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn licm_hoists_invariant_table_handles_and_preserves_lane_and_write_ops() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(f_wave_ty);
+        let f_wave = m.function("dx.op.waveReadLaneFirst.i32", f_wave_ty, Some(Attr::ReadOnly), false);
+
+        let b_entry = m.new_block();
+        let b_loop = m.new_block();
+        let b_exit = m.new_block();
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c16 = m.i32(16);
+        let slot = m.i32(u32::from(SLOT_TABLES));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let srv_cls = m.i8(0);
+        let uav_cls = m.i8(1);
+        let bind_srv = m.aggregate(bind_ty, &[slot, slot, space, srv_cls]);
+        let bind_uav = m.aggregate(bind_ty, &[c1, c1, space, uav_cls]);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+        let op_wave = m.i32(118);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask15 = m.i8(15);
+
+        let h_uav_raw = m.call(b_entry, f_bind, vec![op_bind, bind_uav, c1, b_false]);
+        let h_uav = m.call(b_entry, f_ann, vec![op_ann, h_uav_raw, props]);
+        m.terminate(b_entry, Term::Br(b_loop));
+
+        // Inside loop: invariant handle + SLOT_TABLES load + extract (must hoist),
+        // wave op + UAV store + loop-variant induction add (must stay in loop).
+        let idx = m.phi(b_loop, i32t);
+        let h_tbl_raw = m.call(b_loop, f_bind, vec![op_bind, bind_srv, slot, b_false]);
+        let h_tbl = m.call(b_loop, f_ann, vec![op_ann, h_tbl_raw, props]);
+        let tbl_ret = m.call(b_loop, f_load, vec![op_load, h_tbl, c0, undef, mask15, c4]);
+        let tbl_val = m.extract(b_loop, tbl_ret, 0);
+        let wave_val = m.call(b_loop, f_wave, vec![op_wave, tbl_val]);
+        let div_unsafe = m.bin(b_loop, Bin::UDiv, c16, tbl_val);
+        let sum = m.bin(b_loop, Bin::Add, wave_val, div_unsafe);
+        let off = m.bin(b_loop, Bin::Add, idx, sum);
+        m.call(b_loop, f_store, vec![op_store, h_uav, off, undef, sum, sum, sum, sum, mask15, c4]);
+        let next = m.bin(b_loop, Bin::Add, idx, c1);
+        let cond = m.cmp(b_loop, pred::IULT, next, c16);
+        m.set_phi(idx, vec![(c0, b_entry), (next, b_loop)]);
+        m.terminate(b_loop, Term::CondBr(cond, b_loop, b_exit));
+        m.terminate(b_exit, Term::Ret);
+
+        let V::Inst(i_tbl_raw) = h_tbl_raw else { unreachable!() };
+        let V::Inst(i_tbl) = h_tbl else { unreachable!() };
+        let V::Inst(i_load) = tbl_ret else { unreachable!() };
+        let V::Inst(i_ext) = tbl_val else { unreachable!() };
+        let V::Inst(i_wave) = wave_val else { unreachable!() };
+        let V::Inst(i_div) = div_unsafe else { unreachable!() };
+
+        m.optimise(ALL);
+
+        // Handle creation, annotation, SLOT_TABLES load, and extract hoisted to b_entry.
+        assert!(m.blocks[b_entry].body.contains(&i_tbl_raw));
+        assert!(m.blocks[b_entry].body.contains(&i_tbl));
+        assert!(m.blocks[b_entry].body.contains(&i_load));
+        assert!(m.blocks[b_entry].body.contains(&i_ext));
+        assert!(!m.blocks[b_loop].body.contains(&i_load));
+
+        // Wave op and non-constant-divisor UDiv MUST remain inside b_loop.
+        assert!(m.blocks[b_loop].body.contains(&i_wave));
+        assert!(m.blocks[b_loop].body.contains(&i_div));
+        assert!(m.write().starts_with(b"BC\xC0\xDE"));
     }
 
     #[test]

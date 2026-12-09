@@ -175,6 +175,88 @@ impl<'a> Counted<'a> {
         }
     }
 
+    /// Recognizes a 32-bit scalar bit-clearing walk (`x &= x - 1` or
+    /// `x ^= (1 << ff1(x))` / `x &= ~(1 << ff1(x))`) whose back-edge loops
+    /// strictly while the updated mask is non-zero (`<= 32` iterations).
+    fn bit_walk(&self, header: usize, back_arg: usize, stays: bool, scc: Value) -> Option<u32> {
+        let scc_inst = self.inst(scc)?;
+        // Either `s_and_b32` / `s_xor_b32` / `s_andn2_b32` sets SCC directly
+        // (`result != 0`), or `s_cmp_lg_u32 / s_cmp_gt_u32 next, 0` tests it.
+        let next = if let Some((rel, signed, k, tested)) = compare(scc_inst) {
+            if k != 0 {
+                return None;
+            }
+            let loops_while_nonzero = match (rel, signed, stays) {
+                (Rel::Ne, _, true) | (Rel::Gt, false, true) => true,
+                (Rel::Eq, _, false) => true,
+                _ => false,
+            };
+            if !loops_while_nonzero {
+                return None;
+            }
+            self.source(tested)
+        } else if stays && matches!(scc_inst.name(), "s_and_b32" | "s_xor_b32" | "s_andn2_b32") {
+            scc_inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))?.1
+        } else {
+            return None;
+        };
+
+        let h = &self.p.blocks[header];
+        let join = h.phis.iter().find(|f| {
+            f.args.len() == h.preds.len() && self.source(f.args[back_arg]) == next
+        })?;
+        let next_inst = self.inst(next)?;
+        let [(Reg::S(_), a), (Reg::S(_), b)] = next_inst.reads.as_slice() else {
+            return None;
+        };
+        let (a, b) = (self.source(*a), self.source(*b));
+        let other = match next_inst.name() {
+            "s_and_b32" | "s_xor_b32" => {
+                if a == join.value {
+                    b
+                } else if b == join.value {
+                    a
+                } else {
+                    return None;
+                }
+            }
+            "s_andn2_b32" if a == join.value => b,
+            _ => return None,
+        };
+        match next_inst.name() {
+            // Kernighan's `mask & (mask - 1)`: clears lowest set bit.
+            "s_and_b32" => {
+                let (base, delta) = self.plus(other);
+                (base == join.value && delta == u32::MAX).then_some(32)
+            }
+            // `mask ^ (1 << ff1(mask))` or `mask & ~(1 << ff1(mask))`.
+            "s_xor_b32" | "s_andn2_b32" => {
+                let shift_inst = self.inst(other)?;
+                if shift_inst.name() != "s_lshl_b32" {
+                    return None;
+                }
+                let Fields::Sop { src, .. } = &shift_inst.fields else {
+                    return None;
+                };
+                if src.len() != 2 || immediate(src[0]) != Some(1) {
+                    return None;
+                }
+                let [(Reg::S(_), bit_idx)] = shift_inst.reads.as_slice() else {
+                    return None;
+                };
+                let ff1 = self.inst(self.source(*bit_idx))?;
+                if ff1.name() != "s_ff1_i32_b32" {
+                    return None;
+                }
+                let [(Reg::S(_), src_mask)] = ff1.reads.as_slice() else {
+                    return None;
+                };
+                (self.source(*src_mask) == join.value).then_some(32)
+            }
+            _ => None,
+        }
+    }
+
     /// The passes the loop at `header` makes each time it is entered, if it
     /// counts to a literal (the module's comment). `back` tells the
     /// header's predecessors that are back edges.
@@ -199,6 +281,9 @@ impl<'a> Counted<'a> {
         // The back edge is taken while the compare gives this.
         let stays = on == (taken == header);
         let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
+        if let Some(bound) = self.bit_walk(header, at, stays, scc) {
+            return Some(bound);
+        }
         let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
         // The join the test reads, and what the back edge gives it.
         let (join, ahead) = self.plus(tested);
